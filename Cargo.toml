@@ -1,0 +1,15 @@
+[package]
+name = "ubx-fwupdate"
+version = "0.1.0"
+edition = "2021"
+description = "Firmware update of u-blox F9 receivers (ZED-F9P) from macOS/Linux: the UBX-UPD ROM-loader protocol as observed on the wire"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serialport = { version = "4", default-features = false }
+roxmltree = "0.21"
+md-5 = "0.10"
+
+[dev-dependencies]
