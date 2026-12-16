@@ -149,3 +149,20 @@ safeboot); an older note (2019) says only UART1 works. Untested on hardware.
   UPD-07, MON-VER, UPD-08, CFG-PRT set, FF, MON-VER, UPD-19): the ROM still
   ACK-NAKs the FIS. The port did not go away after UPD-07 in the ROM; the
   ROM answered MON-VER as before. Nothing erased. (flash-real5, 2026-12-16)
+
+## First update on the owner's Facet: done (2026-12-16, HPG 1.13 -> 1.51)
+
+- The ROM ACK-NAKs the FIS for its ISSI 9D:6015 and drives the flash anyway
+  (as ubxfwupdate.exe assumes: it ignores the NAK). `--ignore-fis-nak`.
+- The ROM queues only about 11 messages: with 16 in flight it NAKed the 12th
+  write, and sent no write statuses until then. ubxfwupdate.exe sends one at a
+  time (traced: never more than one write without its status); `--window 1`
+  is now the default. With it every erase and write got its ACK and status.
+- 512 erases, 2646 writes, verify answered `00000000 01` (the first word is
+  0 on the real ROM, the size on the simulator), reboot: MON-VER HPG 1.51,
+  PROTVER 27.50, ROM BASE 0x118B2060.
+- After UPD-0E on USB the first reopen found the old port, which then went
+  away: the reboot now reopens it on each MON-VER try.
+- Every saved setting is gone with the flash (the whole flash is erased): UART1
+  is back at its default rate until facet-gnss-logger sets it again (at its
+  start, or POST /gnss/link).

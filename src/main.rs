@@ -153,6 +153,9 @@ enum Cmd {
         /// Go on when the ROM NAKs the FIS (UPD-19), as ubxfwupdate.exe does
         #[arg(long)]
         ignore_fis_nak: bool,
+        /// Erases and writes in flight at once (ubxfwupdate.exe: about 1, traced; the owner's ROM NAKed the 12th of 16)
+        #[arg(long, default_value_t = 1)]
+        window: usize,
         /// Required: this erases and rewrites the receiver's firmware
         #[arg(long)]
         i_understand_this_writes_the_receiver: bool,
@@ -269,7 +272,7 @@ fn main() -> Result<()> {
             let faults = ubx_fwupdate::sim::Faults { on: fault, nak_fis, corrupt, corrupt_once, ..Default::default() };
             serve(&log, rom, usb, flash.as_deref().map(man_dev).transpose()?, faults, dump_flash.as_ref(), &cmd)?
         }
-        Cmd::Flash { target, fw, flash_xml, fis, baud_safe, baud_upd, chip_erase, no_training, no_reboot, erase_needed_only, fs_marker, ignore_fis_nak, i_understand_this_writes_the_receiver } => {
+        Cmd::Flash { target, fw, flash_xml, fis, baud_safe, baud_upd, chip_erase, no_training, no_reboot, erase_needed_only, fs_marker, ignore_fis_nak, window, i_understand_this_writes_the_receiver } => {
             if !i_understand_this_writes_the_receiver {
                 bail!("refusing to write without --i-understand-this-writes-the-receiver");
             }
@@ -294,6 +297,7 @@ fn main() -> Result<()> {
                 fs_marker,
                 ignore_fis_nak,
             };
+            let t = Timing { window: window.max(1), ..t };
             let new = session::update(&mut c, &t, &img, &db, &o, &mut |s| println!("  {s}"))?;
             println!("done: {} {}", new.sw, new.fwver().unwrap_or(""));
         }

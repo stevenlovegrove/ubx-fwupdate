@@ -570,8 +570,13 @@ pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateO
     let _ = c.drain(Duration::from_millis(100));
     c.link.reconnect(o.baud_cur, t.reconnect)?;
     std::thread::sleep(Duration::from_millis(500));
+    // On USB the old port can still be there after the first reconnect and go
+    // away a moment later (seen on the owner's unit): open it afresh each try.
     let mut new = None;
-    for _ in 0..5 {
+    for k in 0..5 {
+        if k > 0 && c.link.reconnect(o.baud_cur, t.reconnect).is_err() {
+            continue;
+        }
         if let Ok(v) = mon_ver(c, t) {
             new = Some(v);
             break;
