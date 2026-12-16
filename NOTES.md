@@ -122,3 +122,15 @@ Its USB-C reaches both the ESP32 (CH340, `/dev/cu.usbserial-*`) and the
 ZED-F9P's own USB (`/dev/cu.usbmodem*`, 1546:01A9). UART1 is the ESP32's at
 460 800 baud. ubxfwupdate.exe supports USB (it re-enumerates after
 safeboot); an older note (2019) says only UART1 works. Untested on hardware.
+
+## On the owner's Facet (2026-12-16)
+
+- Safeboot over USB: the port disappears as the receiver resets (a read error
+  on the old handle, then the same /dev/cu.usbmodem name comes back within
+  about 3 s). The ROM answers MON-VER with "ROM BOOT 1.02 (a11814)", HW 00190000.
+- UPD-08 reply: `00000000 9d00 1560`: an ISSI flash, JEDEC 9D 60 15
+  (flash.xml category ISSI2, 512 x 4 KiB), not the Winbond the simulator used.
+- The ROM ACK-NAKs the FIS (UPD-19). The header is byte-identical to what
+  ubxfwupdate.exe sends for 9D:6015 (traced: `serve --flash 9D:6015`), and the
+  traffic before it matches the vendor tool's. ubxfwupdate.exe goes on after a
+  NAKed FIS (traced); `--ignore-fis-nak` does the same. Untried as yet.

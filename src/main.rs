@@ -104,6 +104,9 @@ enum Cmd {
         /// The simulated receiver is on USB (CFG-PRT port 3) rather than UART1
         #[arg(long)]
         usb: bool,
+        /// The simulated flash chip, MAN:DEV in hex (default EF:4015, a Winbond)
+        #[arg(long)]
+        flash: Option<String>,
         /// A fault: write|erase:N:drop|nak|fail|noack|nostatus[:sticky] (N 0-based; repeatable)
         #[arg(long)]
         fault: Vec<ubx_fwupdate::sim::Fault>,
@@ -147,6 +150,9 @@ enum Cmd {
         /// Write Sunray's 4-byte marker after the image (ubxfwupdate.exe v21.04 does not)
         #[arg(long)]
         fs_marker: bool,
+        /// Go on when the ROM NAKs the FIS (UPD-19), as ubxfwupdate.exe does
+        #[arg(long)]
+        ignore_fis_nak: bool,
         /// Required: this erases and rewrites the receiver's firmware
         #[arg(long)]
         i_understand_this_writes_the_receiver: bool,
@@ -234,8 +240,8 @@ fn main() -> Result<()> {
             if let Some(x) = flash_xml {
                 let db = load_db(&x)?;
                 if let Some(a) = assume_flash {
-                    let (m, d) = a.split_once(':').context("--assume-flash MAN:DEV")?;
-                    let fis_ = db.fis_for(u16::from_str_radix(m, 16)?, u16::from_str_radix(d, 16)?)?;
+                    let (m, d) = man_dev(&a)?;
+                    let fis_ = db.fis_for(m, d)?;
                     println!("FIS header: {}", hex(&fis_.header));
                     show_plan(&session::plan(&img, fis_, fis_mode(fis))?);
                 }
@@ -246,7 +252,7 @@ fn main() -> Result<()> {
             let db = load_db(&flash_xml)?;
             let mut sim = SimReceiver::zed_f9p();
             let t = Timing { before_verify: std::time::Duration::ZERO, rom_settle: std::time::Duration::ZERO, ..t };
-            let o = UpdateOptions { fis_mode: fis_mode(fis), chip_erase, training: true, baud_cur: 9600, baud_safe: 9600, baud_upd: 9600, reboot: true, erase_all: true, fs_marker: false };
+            let o = UpdateOptions { fis_mode: fis_mode(fis), chip_erase, training: true, baud_cur: 9600, baud_safe: 9600, baud_upd: 9600, reboot: true, erase_all: true, fs_marker: false, ignore_fis_nak: false };
             let new = {
                 let mut c = Conn::new(&mut sim, cli.verbose);
                 session::update(&mut c, &t, &img, &db, &o, &mut |s| println!("  {s}"))?
@@ -259,11 +265,11 @@ fn main() -> Result<()> {
             }
             println!("simulated update done: now {} {}; {} erases, {} writes, {} bytes written twice", new.sw, new.fwver().unwrap_or("?"), sim.erases, sim.writes, sim.overwrites);
         }
-        Cmd::Serve { log, rom, dump_flash, usb, fault, nak_fis, corrupt, corrupt_once, cmd } => {
+        Cmd::Serve { log, rom, dump_flash, usb, flash, fault, nak_fis, corrupt, corrupt_once, cmd } => {
             let faults = ubx_fwupdate::sim::Faults { on: fault, nak_fis, corrupt, corrupt_once, ..Default::default() };
-            serve(&log, rom, usb, faults, dump_flash.as_ref(), &cmd)?
+            serve(&log, rom, usb, flash.as_deref().map(man_dev).transpose()?, faults, dump_flash.as_ref(), &cmd)?
         }
-        Cmd::Flash { target, fw, flash_xml, fis, baud_safe, baud_upd, chip_erase, no_training, no_reboot, erase_needed_only, fs_marker, i_understand_this_writes_the_receiver } => {
+        Cmd::Flash { target, fw, flash_xml, fis, baud_safe, baud_upd, chip_erase, no_training, no_reboot, erase_needed_only, fs_marker, ignore_fis_nak, i_understand_this_writes_the_receiver } => {
             if !i_understand_this_writes_the_receiver {
                 bail!("refusing to write without --i-understand-this-writes-the-receiver");
             }
@@ -286,6 +292,7 @@ fn main() -> Result<()> {
                 reboot: !no_reboot,
                 erase_all: !erase_needed_only,
                 fs_marker,
+                ignore_fis_nak,
             };
             let new = session::update(&mut c, &t, &img, &db, &o, &mut |s| println!("  {s}"))?;
             println!("done: {} {}", new.sw, new.fwver().unwrap_or(""));
@@ -294,7 +301,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn serve(log: &PathBuf, rom: bool, usb: bool, faults: ubx_fwupdate::sim::Faults, dump: Option<&PathBuf>, cmd: &[String]) -> Result<()> {
+fn serve(log: &PathBuf, rom: bool, usb: bool, flash: Option<(u16, u16)>, faults: ubx_fwupdate::sim::Faults, dump: Option<&PathBuf>, cmd: &[String]) -> Result<()> {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
@@ -319,6 +326,9 @@ fn serve(log: &PathBuf, rom: bool, usb: bool, faults: ubx_fwupdate::sim::Faults,
     }
     if usb {
         sim.port_id = 3;
+    }
+    if let Some((m, d)) = flash {
+        (sim.man, sim.dev) = (m, d);
     }
     sim.faults = faults;
     let mut flog = std::fs::File::create(log)?;
@@ -388,4 +398,11 @@ fn serve(log: &PathBuf, rom: bool, usb: bool, faults: ubx_fwupdate::sim::Faults,
     println!("receiver left in {:?}; verifies {}", sim.mode, sim.verifies);
     println!("command exited {status}; sim: {} erases, {} writes, FIS {:?} bytes; log {}", sim.erases, sim.writes, sim.fis.as_ref().map(|f| f.len()), log.display());
     Ok(())
+}
+
+/// `9D:6015` or `0x9D:0x6015`.
+fn man_dev(s: &str) -> Result<(u16, u16)> {
+    let (m, d) = s.split_once(':').context("MAN:DEV")?;
+    let h = |x: &str| u16::from_str_radix(x.trim_start_matches("0x").trim_start_matches("0X"), 16);
+    Ok((h(m)?, h(d)?))
 }

@@ -307,6 +307,8 @@ pub struct UpdateOptions {
     /// After the image, write Sunray's 4-byte "file-system marker" (`0D 05 00 00`) at the next sector;
     /// ubxfwupdate.exe v21.04 does not.
     pub fs_marker: bool,
+    /// Go on when the ROM NAKs the FIS, as ubxfwupdate.exe does (traced); the first erase then shows whether the ROM can drive the flash.
+    pub ignore_fis_nak: bool,
 }
 
 /// One erase or write in flight.
@@ -438,23 +440,28 @@ pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateO
         c.raw(&TRAINING)?;
     }
     let found = Found { ver: mon_ver(c, t)?, safeboot: None };
-    // "ROM CRC Poll": U4 0, U4 ?, U4 the ROM's CRC (= MON-VER's ROM BASE).
-    let crc = c.poll_then_ack(UPD_ROM_CRC, &[], t)?.context("no ROM CRC (UPD-25)")?;
-    ensure!(crc.len() == 12, "ROM CRC reply of {} bytes", crc.len());
-    let rom_crc = u32::from_le_bytes(crc[8..12].try_into().unwrap());
-    if let Some(base) = found.ver.rom_base() {
-        ensure!(base == rom_crc, "UPD-25 says ROM 0x{rom_crc:08X}, MON-VER 0x{base:08X}");
+    if !found.ver.in_rom() {
+        // "ROM CRC Poll": U4 0, U4 ?, U4 the ROM's CRC (= MON-VER's ROM BASE).
+        let crc = c.poll_then_ack(UPD_ROM_CRC, &[], t)?.context("no ROM CRC (UPD-25)")?;
+        ensure!(crc.len() == 12, "ROM CRC reply of {} bytes", crc.len());
+        let rom_crc = u32::from_le_bytes(crc[8..12].try_into().unwrap());
+        if let Some(base) = found.ver.rom_base() {
+            ensure!(base == rom_crc, "UPD-25 says ROM 0x{rom_crc:08X}, MON-VER 0x{base:08X}");
+        }
+        progress(&format!("ROM CRC 0x{rom_crc:08X}"));
+        // "Getting Port connection to receiver": the port this link is (1 UART1, 2 UART2, 3 USB).
+        let prt = c.poll(ubx::CLS_CFG, ubx::CFG_PRT, &[], t)?.context("no CFG-PRT reply")?;
+        let port_id = *prt.first().context("empty CFG-PRT reply")?;
+        progress(&format!("connected to port {port_id}"));
+    } else {
+        // Already in the ROM (a safeboot before, or no firmware): straight to the flash, as Sunray does.
+        progress(&format!("already in the ROM: {}", found.ver.sw));
     }
-    progress(&format!("ROM CRC 0x{rom_crc:08X}"));
-    // "Getting Port connection to receiver": the port this link is (1 UART1, 2 UART2, 3 USB).
-    let prt = c.poll(ubx::CLS_CFG, ubx::CFG_PRT, &[], t)?.context("no CFG-PRT reply")?;
-    let port_id = *prt.first().context("empty CFG-PRT reply")?;
-    progress(&format!("connected to port {port_id}"));
-
     if !found.ver.in_rom() {
         progress("safeboot: UPD-07, the receiver resets into its ROM");
         c.send(ubx::CLS_UPD, UPD_SAFEBOOT, &[])?;
-        c.drain(Duration::from_millis(100))?;
+        // On USB the port goes away as the receiver resets: a read error here is expected.
+        let _ = c.drain(Duration::from_millis(100));
         c.link.reconnect(o.baud_safe, t.reconnect)?;
         std::thread::sleep(t.rom_settle);
         if o.training {
@@ -491,7 +498,8 @@ pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateO
 
     match c.acked(ubx::CLS_UPD, UPD_FIS, &p.fis.header, t.packet_feedback)? {
         Some(true) => {}
-        other => bail!("the FIS (UPD-19) was not accepted: {other:?}"),
+        Some(false) if o.ignore_fis_nak => progress("the ROM NAKed the FIS: going on, as ubxfwupdate.exe does"),
+        other => bail!("the FIS (UPD-19) was not accepted: {other:?} (--ignore-fis-nak goes on, as ubxfwupdate.exe does)"),
     }
 
     let ss = p.fis.sector_size;
@@ -559,7 +567,7 @@ pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateO
         return mon_ver(c, t);
     }
     c.send(ubx::CLS_UPD, UPD_REBOOT, &[])?;
-    c.drain(Duration::from_millis(100))?;
+    let _ = c.drain(Duration::from_millis(100));
     c.link.reconnect(o.baud_cur, t.reconnect)?;
     std::thread::sleep(Duration::from_millis(500));
     let mut new = None;
@@ -592,7 +600,7 @@ mod tests {
     }
 
     fn opts(fis_mode: FisMode, chip_erase: bool) -> UpdateOptions {
-        UpdateOptions { fis_mode, chip_erase, training: true, baud_cur: 38400, baud_safe: 9600, baud_upd: 9600, reboot: true, erase_all: true, fs_marker: false }
+        UpdateOptions { fis_mode, chip_erase, training: true, baud_cur: 38400, baud_safe: 9600, baud_upd: 9600, reboot: true, erase_all: true, fs_marker: false, ignore_fis_nak: false }
     }
 
     fn image() -> Image {
