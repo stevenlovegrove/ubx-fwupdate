@@ -83,6 +83,30 @@ enum Cmd {
         fis: FisArg,
         #[arg(long)]
         chip_erase: bool,
+        /// Write the simulated flash here at the end
+        #[arg(long)]
+        dump_flash: Option<PathBuf>,
+        /// Write what the simulator received here, one message a line
+        #[arg(long)]
+        log: Option<PathBuf>,
+    },
+    /// Act as a simulated receiver on a command's stdin/stdout (e.g. ubxfwupdate.exe -p STDIO under Wine), logging every frame
+    Serve {
+        /// Where the frames both ways are logged (and the raw bytes, as <log>.host / <log>.rcv)
+        #[arg(long)]
+        log: PathBuf,
+        /// Start in the ROM loader rather than the firmware
+        #[arg(long)]
+        rom: bool,
+        /// Write the simulated flash here at the end
+        #[arg(long)]
+        dump_flash: Option<PathBuf>,
+        /// The simulated receiver is on USB (CFG-PRT port 3) rather than UART1
+        #[arg(long)]
+        usb: bool,
+        /// The command, after --
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
     },
     /// WRITES THE RECEIVER'S FLASH
     Flash {
@@ -92,8 +116,8 @@ enum Cmd {
         fw: Fw,
         #[arg(long)]
         flash_xml: PathBuf,
-        /// Where the FIS goes (unverified against ubxfwupdate.exe: see NOTES.md)
-        #[arg(long, value_enum)]
+        /// Where the FIS goes: merge (the header at offset 0, the image after it) is what ubxfwupdate.exe does
+        #[arg(long, value_enum, default_value = "merge")]
         fis: FisArg,
         /// Baud rate in the ROM and during the transfer (UART only)
         #[arg(long, default_value_t = 9600)]
@@ -106,6 +130,12 @@ enum Cmd {
         no_training: bool,
         #[arg(long)]
         no_reboot: bool,
+        /// Erase only the sectors the image needs (ubxfwupdate.exe erases them all)
+        #[arg(long)]
+        erase_needed_only: bool,
+        /// Write Sunray's 4-byte marker after the image (ubxfwupdate.exe v21.04 does not)
+        #[arg(long)]
+        fs_marker: bool,
         /// Required: this erases and rewrites the receiver's firmware
         #[arg(long)]
         i_understand_this_writes_the_receiver: bool,
@@ -200,19 +230,26 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Sim { fw, flash_xml, fis, chip_erase } => {
+        Cmd::Sim { fw, flash_xml, fis, chip_erase, dump_flash, log } => {
             let img = load_image(&fw)?;
             let db = load_db(&flash_xml)?;
             let mut sim = SimReceiver::zed_f9p();
             let t = Timing { before_verify: std::time::Duration::ZERO, rom_settle: std::time::Duration::ZERO, ..t };
-            let o = UpdateOptions { fis_mode: fis_mode(fis), chip_erase, training: true, baud_cur: 9600, baud_safe: 9600, baud_upd: 9600, reboot: true };
+            let o = UpdateOptions { fis_mode: fis_mode(fis), chip_erase, training: true, baud_cur: 9600, baud_safe: 9600, baud_upd: 9600, reboot: true, erase_all: true, fs_marker: false };
             let new = {
                 let mut c = Conn::new(&mut sim, cli.verbose);
                 session::update(&mut c, &t, &img, &db, &o, &mut |s| println!("  {s}"))?
             };
+            if let Some(d) = dump_flash {
+                std::fs::write(d, &sim.flash)?;
+            }
+            if let Some(l) = log {
+                std::fs::write(l, sim.log.join("\n"))?;
+            }
             println!("simulated update done: now {} {}; {} erases, {} writes, {} bytes written twice", new.sw, new.fwver().unwrap_or("?"), sim.erases, sim.writes, sim.overwrites);
         }
-        Cmd::Flash { target, fw, flash_xml, fis, baud_safe, baud_upd, chip_erase, no_training, no_reboot, i_understand_this_writes_the_receiver } => {
+        Cmd::Serve { log, rom, dump_flash, usb, cmd } => serve(&log, rom, usb, dump_flash.as_ref(), &cmd)?,
+        Cmd::Flash { target, fw, flash_xml, fis, baud_safe, baud_upd, chip_erase, no_training, no_reboot, erase_needed_only, fs_marker, i_understand_this_writes_the_receiver } => {
             if !i_understand_this_writes_the_receiver {
                 bail!("refusing to write without --i-understand-this-writes-the-receiver");
             }
@@ -233,10 +270,102 @@ fn main() -> Result<()> {
                 baud_safe,
                 baud_upd: baud_upd.unwrap_or(baud_safe),
                 reboot: !no_reboot,
+                erase_all: !erase_needed_only,
+                fs_marker,
             };
             let new = session::update(&mut c, &t, &img, &db, &o, &mut |s| println!("  {s}"))?;
             println!("done: {} {}", new.sw, new.fwver().unwrap_or(""));
         }
     }
+    Ok(())
+}
+
+fn serve(log: &PathBuf, rom: bool, usb: bool, dump: Option<&PathBuf>, cmd: &[String]) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use ubx_fwupdate::ubx::Framer;
+
+    let mut child = Command::new(&cmd[0]).args(&cmd[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().context("starting the command")?;
+    let mut to_child = child.stdin.take().unwrap();
+    let mut from_child = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = from_child.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut sim = SimReceiver::zed_f9p();
+    if rom {
+        sim.mode = ubx_fwupdate::sim::Mode::Rom;
+    }
+    if usb {
+        sim.port_id = 3;
+    }
+    let mut flog = std::fs::File::create(log)?;
+    let mut raw_host = std::fs::File::create(log.with_extension("host"))?;
+    let mut raw_rcv = std::fs::File::create(log.with_extension("rcv"))?;
+    let (mut fh, mut fr) = (Framer::new(), Framer::new());
+    let t0 = Instant::now();
+    let mut text = Vec::new();
+    let mut last_out = Instant::now();
+    let mut filler = 0usize;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(2)) {
+            Ok(bytes) => {
+                raw_host.write_all(&bytes)?;
+                let frames = fh.push(&bytes);
+                if frames.is_empty() && bytes.iter().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace()) {
+                    text.extend(&bytes);
+                }
+                for f in frames {
+                    let p = &f.payload;
+                    writeln!(flog, "{:9.3} host> {:02X}-{:02X} [{}] {}", t0.elapsed().as_secs_f64(), f.class, f.id, p.len(), hex(&p[..p.len().min(96)]))?;
+                }
+                let before = sim.log.len();
+                sim.input(&bytes);
+                for l in &sim.log[before..] {
+                    writeln!(flog, "          sim: {l}")?;
+                }
+                if fh.skipped > 0 {
+                    writeln!(flog, "          ({} non-frame bytes so far from host)", fh.skipped)?;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        let mut out = sim.output(usize::MAX);
+        // A pipe has no read timeout: the host's waits for quiet would never end. A receiver is never quiet
+        // anyway; send filler when idle (NMEA in the firmware, a zero byte in the ROM).
+        if out.is_empty() && last_out.elapsed() > Duration::from_millis(5) {
+            out = if sim.mode == ubx_fwupdate::sim::Mode::App { b"$GNTXT,01,01,02,idle*00\r\n".to_vec() } else { vec![0] };
+            filler += out.len();
+        } else if !out.is_empty() {
+            for f in fr.push(&out) {
+                let p = &f.payload;
+                writeln!(flog, "{:9.3} <rcv  {:02X}-{:02X} [{}] {}", t0.elapsed().as_secs_f64(), f.class, f.id, p.len(), hex(&p[..p.len().min(96)]))?;
+            }
+        }
+        if !out.is_empty() {
+            raw_rcv.write_all(&out)?;
+            last_out = Instant::now();
+            if to_child.write_all(&out).and_then(|_| to_child.flush()).is_err() {
+                break;
+            }
+        }
+    }
+    let status = child.wait()?;
+    if !text.is_empty() {
+        writeln!(flog, "--- text on the host's stdout ---\n{}", String::from_utf8_lossy(&text))?;
+    }
+    println!("filler bytes sent: {filler}");
+    if let Some(d) = dump {
+        std::fs::write(d, &sim.flash)?;
+    }
+    println!("command exited {status}; sim: {} erases, {} writes, FIS {:?} bytes; log {}", sim.erases, sim.writes, sim.fis.as_ref().map(|f| f.len()), log.display());
     Ok(())
 }

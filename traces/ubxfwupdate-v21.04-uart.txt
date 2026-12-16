@@ -1,0 +1,148 @@
+# ubxfwupdate.exe v21.04 (u-center 22.02) under Wine, -p STDIO, against `ubx-fwupdate serve`
+# command: ubxfwupdate.exe -p STDIO -b 9600:9600:9600 -F flash.xml -s 1 -t 1 -v 2 -R 1 -C 0 UBX_F9_100_HPG151_ZED_F9P.6c43b30ccfed539322eccedfb96ad933.bin
+# frames both ways; payloads shown only where they carry no firmware data; runs of erases/writes collapsed
+
+    1.176 host> 0A-04 [0] 
+    1.176 <rcv  0A-04 [220] 45585420434f524520312e3030202866313063333629000000000000000030303139303030300000524f4d20424153452030783131384232303630000000000000000000000046575645523d48504720312e3133000000000000000000000000
+    1.178 host> 09-25 [0] 
+    1.178 <rcv  09-25 [12] 0000000052b1c02a60208b11
+    1.178 <rcv  05-01 [2] 0925
+    1.179 host> 06-00 [0] 
+    1.179 <rcv  06-00 [20] 01000000c0080000802500002300230000000000
+    1.180 <rcv  05-01 [2] 0600
+    1.188 host> 09-07 [0] 
+    3.203 host> 0A-04 [0] 
+    3.203 <rcv  0A-04 [40] 524f4d20424f4f5420312e3032000000000000000000000000000000000030303139303030300000
+    3.205 host> 09-08 [4] 48000000
+    3.205 <rcv  09-08 [8] 00000000ef001540
+    3.205 <rcv  05-01 [2] 0908
+    3.763 host> 06-00 [20] 01000000c0080000802500000100010000000000
+    3.763 <rcv  05-01 [2] 0600
+    4.165 host> 0A-04 [0] 
+    4.165 <rcv  0A-04 [40] 524f4d20424f4f5420312e3032000000000000000000000000000000000030303139303030300000
+    4.166 host> 09-19 [72] 021bbc08ef401500001000000002000002000000cc000000e02e00001000000089000000e9010000750200000d05000001030000e9060000000000eb7d0d0300757a005000000000
+    4.166 <rcv  05-01 [2] 0919
+          ... 9474 x UPD-0B/0C + replies (erases and writes interleaved)
+   29.520 host> 09-0D [18] 010100000000d0ab1400a90c40a2c2e53a8f
+   29.543 <rcv  09-0D [5] d0ab140001
+   29.544 host> 09-0E [0] 
+
+# its log (stderr), progress characters removed:
+----------CMD line arguments-----------
+Image file:        Z:\img\UBX_F9_100_HPG151_ZED_F9P.6c43b30ccfed539322eccedfb96ad933.bin
+Flash:             <compiled-in>
+Fis:               flash.xml
+Port:              STDIO
+Baudrates:         9600/9600/9600
+Safeboot:          1
+Reset:             1
+AutoBaud:          0
+Verbose:           2
+Erase all:         1
+Erase only:        0
+Training sequence: 1
+Chip erase:        0
+Merging FIS:       0
+Update RAM:        0
+Use USB alt:       0
+Production:        0xff
+SPI device description:   -
+SPI clock divisor: 50
+Flash only:        FALSE
+UPD-POS payload:   
+Module config:     0xffffffff
+Used port:         0
+---------------------------------------
+  0.0 u-blox Firmware Update Tool version 21.04DEV
+  0.0 Updating Firmware 'Z:\img\UBX_F9_100_HPG151_ZED_F9P.6c43b30ccfed539322eccedfb96ad933.bin' of receiver over 'STDIO'
+  0.0   - Opening and buffering image file
+  0.0   - Verifying image
+  0.0   - image 0 size 766056
+  0.0   - image 1 size 588540
+  0.0   - config size 0
+  0.0   - Trying to open port STDIO
+  0.0   - Setting baudrate to 9600
+<AC>Setbaud 9600<\AC>  0.2   - Sending training sequence
+  0.2   - Received Version information
+  0.2   - Receiver currently running SW 'EXT CORE 1.00 (f10c36)'
+  0.2   - Receiver HW '00190000', Generation 9.0
+  0.2   - Sending ROM CRC Poll
+  0.2 ROM CRC: 0x118B2060
+  0.2 u-blox9 ROM1.02 hardware detected (0x118B2060)
+  0.2  Getting Port connection to receiver
+  0.2   - Connected port is: UART1
+  0.2  Commanding Safeboot
+  1.0   - Re-enumerating...
+<AC>Reenum 0<\AC>  2.0   - Setting baudrate to 9600
+<AC>Setbaud 9600<\AC>  2.2   - Sending training sequence
+  2.2  Detecting Flash manufacturer and device IDs
+  2.2   - Flash ManId: 0x00EF DevId: 0x4015
+  2.8   - FIS information merged
+  2.8   - Flash size:   2097152
+  2.8   -  Flash block:  512 x 4096
+  3.0   - Setting baudrate to 9600
+<AC>Setbaud 9600<\AC>  3.2   - FIS sent to the receiver
+  3.2  Receiver info collected, downloading to flash...
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEEE
+EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEe........................
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+EEEEEe.........................................................................
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEe...........................................
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+EEe............................................................................
+max retries: e: 0(  0) w: 0(  0)
+WWWwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEe......................................
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwEEEEEEEEEEEE
+EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEe
+eeeeeee........................................................................
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwEEEEEEEEEEEEEEEEEEEEEEEEE
+EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEeeeeeeee..................
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+wwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WwwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWwwEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWwwEEEEEEEE
+max retries: e: 0(  0) w: 0(  0)
+max retries: e: 0(  0) w: 0(  0)
+max retries: e: 0(  0) w: 0(  0)
+ 28.6  Verifying Image on hardware
+ 28.6  CRC check SUCCESS
+ 28.6  Rebooting receiver
+ 28.6 Firmware Update SUCCESS

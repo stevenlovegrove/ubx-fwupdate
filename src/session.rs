@@ -1,22 +1,20 @@
 //! The conversation with the receiver: a read-only check, and the update.
 //!
-//! The update, as observed on the wire by others (Sunray's `ubxfwupdate.py`,
-//! built from captures of u-blox's ubxfwupdate.exe) and agreeing with the
-//! order of ubxfwupdate.exe's own log messages:
+//! The update, in the order u-blox's ubxfwupdate.exe (v21.04, u-center
+//! 22.02) does it, traced byte for byte against [`crate::sim`] (NOTES.md):
 //!
 //! | step | sends | waits for |
 //! |---|---|---|
-//! | identify | MON-VER (MON-HW3) | MON-VER |
-//! | safeboot | UPD-07 (empty): the receiver resets into its ROM | the port back; `55 55` (training); MON-VER from the ROM |
-//! | start loader | UPD-07 `01` | ACK |
-//! | loader version | UPD-06 (poll) | UPD-06 (1 byte) and ACK |
-//! | stop GNSS | CFG-RST `04 00 00 00 08 00` | nothing |
+//! | identify | `55 55`, MON-VER | MON-VER |
+//! | ROM CRC | UPD-25 (poll) | UPD-25 `U4 0, U4 ?, U4 ROM CRC` (= ROM BASE) and ACK |
+//! | port | CFG-PRT (poll) | CFG-PRT: the port this link is |
+//! | safeboot | UPD-07 (empty): the receiver resets into its ROM | the port back; `55 55`; MON-VER from the ROM |
 //! | flash ID | UPD-08 `48 00 00 00` | UPD-08 `U4 status, U2 man, U2 dev` and ACK |
-//! | baud (UART only) | CFG-PRT UART1; then 1024 × FF and MON-VER at the new rate | MON-VER |
-//! | FIS | UPD-19 (72-byte header) | ACK |
-//! | erase | UPD-0B `U4 offset` per sector, ahead of the writes (or UPD-16 chip erase) | ACK; UPD-0B `U4 offset, U1 1` (UPD-16 `01`) |
-//! | write | UPD-0C `U4 offset, U4 len, data` in 512-byte blocks, pipelined | ACK; UPD-0C `U4 offset, U1 1` |
-//! | marker | UPD-0C of `0D 05 00 00` at the next sector after the data | ACK |
+//! | baud | CFG-PRT of UART1 (whatever the link; at the update rate, UBX only); 1024 × FF; MON-VER | MON-VER |
+//! | FIS | UPD-19 (72-byte header, [`crate::flashdb`]) | ACK |
+//! | erase | UPD-0B `U4 offset` per sector, ahead of the writes (or UPD-16 chip erase) | ACK; UPD-0B `U4 offset, U1 1` |
+//! | write | UPD-0C `U4 offset, U4 len, data`: the FIS then the image from offset 0, 512-byte blocks | ACK; UPD-0C `U4 offset, U1 1` |
+//! | (erase) | the rest of the flash, sector by sector (`Erase all`; the old firmware's saved configuration with it) | as erase |
 //! | verify | UPD-0D `01 01 00 00 00 00, U4 size, U4 s1, U4 s2` | UPD-0D, byte 4 = 1 |
 //! | reboot | UPD-0E | the port back; MON-VER of the new firmware |
 
@@ -30,6 +28,8 @@ use crate::image::{verify_sums, Image};
 use crate::link::Link;
 use crate::ubx::{self, Frame, Framer, MonVer};
 
+/// A poll: `U4 0, U4 ROM CRC, U4 ROM BASE` and ACK (ubxfwupdate.exe's "ROM CRC Poll"; Sunray's "probe").
+pub const UPD_ROM_CRC: u8 = 0x25;
 pub const UPD_SAFEBOOT: u8 = 0x07;
 pub const UPD_LOADER_VERSION: u8 = 0x06;
 pub const UPD_FLASH_ID: u8 = 0x08;
@@ -56,7 +56,7 @@ pub struct Timing {
     pub rom_settle: Duration,
     pub packet_feedback: Duration,
     pub chip_erase: Duration,
-    /// Quiet before the verify (Sunray waits 14.4 s, as ubxfwupdate.exe did in its capture).
+    /// Quiet before the verify (ubxfwupdate.exe v21.04: none; Sunray waits 14.4 s).
     pub before_verify: Duration,
     pub verify: Duration,
     pub window: usize,
@@ -71,7 +71,7 @@ impl Default for Timing {
             rom_settle: Duration::from_millis(1050),
             packet_feedback: Duration::from_millis(1500),
             chip_erase: Duration::from_secs(120),
-            before_verify: Duration::from_millis(14_400),
+            before_verify: Duration::from_millis(300),
             verify: Duration::from_secs(20),
             window: 16,
         }
@@ -192,10 +192,14 @@ pub struct Found {
 }
 
 pub fn identify(c: &mut Conn, t: &Timing) -> Result<Found> {
-    let p = c.poll(ubx::CLS_MON, ubx::MON_VER, &[], t)?.context("no MON-VER reply: wrong port or baud rate?")?;
-    let ver = MonVer::parse(&p).context("MON-VER reply malformed")?;
+    let ver = mon_ver(c, t)?;
     let safeboot = c.poll(ubx::CLS_MON, ubx::MON_HW3, &[], &Timing { retries: 1, ..t.clone() })?.and_then(|p| ubx::mon_hw3_safeboot(&p));
     Ok(Found { ver, safeboot })
+}
+
+pub fn mon_ver(c: &mut Conn, t: &Timing) -> Result<MonVer> {
+    let p = c.poll(ubx::CLS_MON, ubx::MON_VER, &[], t)?.context("no MON-VER reply: wrong port or baud rate?")?;
+    MonVer::parse(&p).context("MON-VER reply malformed")
 }
 
 /// What must hold before anything is written.
@@ -296,6 +300,11 @@ pub struct UpdateOptions {
     pub baud_safe: u32,
     pub baud_upd: u32,
     pub reboot: bool,
+    /// Erase every sector, as ubxfwupdate.exe does (`Erase all: 1`), not only those the image needs.
+    pub erase_all: bool,
+    /// After the image, write Sunray's 4-byte "file-system marker" (`0D 05 00 00`) at the next sector;
+    /// ubxfwupdate.exe v21.04 does not.
+    pub fs_marker: bool,
 }
 
 /// One erase or write in flight.
@@ -372,33 +381,49 @@ fn settle(c: &mut Conn, pipe: &mut Pipe, t: &Timing, left: usize) -> Result<()> 
     Ok(())
 }
 
-/// The update. The caller has judged the receiver and the image.
+/// UART1's CFG-PRT (mode 8N1, UBX in and out only), as ubxfwupdate.exe sends it before the FIS.
+pub fn cfg_prt(port_id: u8, baud: u32) -> Vec<u8> {
+    let mut prt = vec![port_id, 0x00, 0x00, 0x00];
+    prt.extend(0x0000_08C0u32.to_le_bytes());
+    prt.extend(baud.to_le_bytes());
+    prt.extend([1, 0, 1, 0, 0, 0, 0, 0]);
+    prt
+}
+
+/// The update, in ubxfwupdate.exe's order (traced, NOTES.md). The caller has judged the receiver and the image.
 pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateOptions, progress: &mut dyn FnMut(&str)) -> Result<MonVer> {
-    let found = identify(c, t)?;
+    // ubxfwupdate.exe sends the training bytes, and sets UART1, on USB too (traced).
+    if o.training {
+        c.raw(&TRAINING)?;
+    }
+    let found = Found { ver: mon_ver(c, t)?, safeboot: None };
+    // "ROM CRC Poll": U4 0, U4 ?, U4 the ROM's CRC (= MON-VER's ROM BASE).
+    let crc = c.poll_then_ack(UPD_ROM_CRC, &[], t)?.context("no ROM CRC (UPD-25)")?;
+    ensure!(crc.len() == 12, "ROM CRC reply of {} bytes", crc.len());
+    let rom_crc = u32::from_le_bytes(crc[8..12].try_into().unwrap());
+    if let Some(base) = found.ver.rom_base() {
+        ensure!(base == rom_crc, "UPD-25 says ROM 0x{rom_crc:08X}, MON-VER 0x{base:08X}");
+    }
+    progress(&format!("ROM CRC 0x{rom_crc:08X}"));
+    // "Getting Port connection to receiver": the port this link is (1 UART1, 2 UART2, 3 USB).
+    let prt = c.poll(ubx::CLS_CFG, ubx::CFG_PRT, &[], t)?.context("no CFG-PRT reply")?;
+    let port_id = *prt.first().context("empty CFG-PRT reply")?;
+    progress(&format!("connected to port {port_id}"));
+
     if !found.ver.in_rom() {
         progress("safeboot: UPD-07, the receiver resets into its ROM");
         c.send(ubx::CLS_UPD, UPD_SAFEBOOT, &[])?;
         c.drain(Duration::from_millis(100))?;
         c.link.reconnect(o.baud_safe, t.reconnect)?;
         std::thread::sleep(t.rom_settle);
+        if o.training {
+            c.raw(&TRAINING)?;
+        }
+        let rom = c.poll(ubx::CLS_MON, ubx::MON_VER, &[], t)?.context("no MON-VER from the ROM after safeboot")?;
+        let rom = MonVer::parse(&rom).context("ROM MON-VER malformed")?;
+        progress(&format!("now running: {}", rom.sw));
+        ensure!(rom.in_rom(), "after safeboot the receiver still runs {:?}, not its ROM", rom.sw);
     }
-    if o.training && c.link.has_baud() {
-        c.raw(&TRAINING)?;
-    }
-    let rom = c.poll(ubx::CLS_MON, ubx::MON_VER, &[], t)?.context("no MON-VER from the ROM after safeboot")?;
-    let rom = MonVer::parse(&rom).context("ROM MON-VER malformed")?;
-    progress(&format!("ROM: {}", rom.sw));
-    ensure!(rom.in_rom(), "after safeboot the receiver still runs {:?}, not its ROM", rom.sw);
-
-    match c.acked(ubx::CLS_UPD, UPD_SAFEBOOT, &[1], t.reply)? {
-        Some(true) => {}
-        other => bail!("starting the flash loader (UPD-07 01): {other:?}"),
-    }
-    let lv = c.poll_then_ack(UPD_LOADER_VERSION, &[], t)?.context("no loader version (UPD-06)")?;
-    ensure!(lv.len() == 1, "loader version reply of {} bytes", lv.len());
-    progress(&format!("loader {}.{}", lv[0] >> 4, lv[0] & 15));
-    c.send(ubx::CLS_CFG, ubx::CFG_RST, &STOP_GNSS)?;
-    c.drain(Duration::from_millis(200))?;
 
     let id = c.poll_then_ack(UPD_FLASH_ID, &FLASH_ID_ARG.to_le_bytes(), t)?.context("no flash ID (UPD-08)")?;
     ensure!(id.len() == 8, "flash ID reply of {} bytes", id.len());
@@ -410,13 +435,10 @@ pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateO
     progress(&format!("flash 0x{man:02X} 0x{dev:04X} ({}): {} x {} bytes", fis.device.cmdset, fis.sector_count, fis.sector_size));
     let p = plan(image, fis, o.fis_mode)?;
 
-    if c.link.has_baud() && o.baud_upd != o.baud_safe {
-        progress(&format!("baud {} -> {}", o.baud_safe, o.baud_upd));
-        let mut prt = vec![0x01, 0x00, 0x00, 0x00];
-        prt.extend(0x0000_08C0u32.to_le_bytes());
-        prt.extend(o.baud_upd.to_le_bytes());
-        prt.extend([1, 0, 1, 0, 0, 0, 0, 0]);
-        c.send(ubx::CLS_CFG, ubx::CFG_PRT, &prt)?;
+    // UART1 set for the transfer (on USB too, and at an unchanged rate), then 1024 x FF and MON-VER: as ubxfwupdate.exe.
+    {
+        progress(&format!("UART1 at {} baud", o.baud_upd));
+        c.send(ubx::CLS_CFG, ubx::CFG_PRT, &cfg_prt(1, o.baud_upd))?;
         c.drain(Duration::from_millis(100))?;
         c.link.set_baud(o.baud_upd)?;
         std::thread::sleep(Duration::from_millis(200));
@@ -462,11 +484,17 @@ pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateO
             progress(&format!("write {}/{} blocks", k + 1, total));
         }
     }
-    erase_to(c, &mut pipe, p.marker_offset / ss, &mut erased)?;
-    let mut payload = p.marker_offset.to_le_bytes().to_vec();
-    payload.extend((FS_MARKER.len() as u32).to_le_bytes());
-    payload.extend(FS_MARKER);
-    pipelined(c, &mut pipe, t, UPD_WRITE, p.marker_offset, &payload)?;
+    if o.fs_marker {
+        erase_to(c, &mut pipe, p.marker_offset / ss, &mut erased)?;
+        let mut payload = p.marker_offset.to_le_bytes().to_vec();
+        payload.extend((FS_MARKER.len() as u32).to_le_bytes());
+        payload.extend(FS_MARKER);
+        pipelined(c, &mut pipe, t, UPD_WRITE, p.marker_offset, &payload)?;
+    }
+    if o.erase_all && erased != u32::MAX && erased < p.fis.sector_count {
+        progress(&format!("erase the rest: sectors {erased}..{}", p.fis.sector_count));
+        erase_to(c, &mut pipe, p.fis.sector_count - 1, &mut erased)?;
+    }
     settle(c, &mut pipe, t, 0)?;
     // Statuses still on their way.
     pump(c, &mut pipe, Instant::now() + Duration::from_millis(300))?;
@@ -482,7 +510,7 @@ pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateO
     progress("verified");
 
     if !o.reboot {
-        return Ok(rom);
+        return mon_ver(c, t);
     }
     c.send(ubx::CLS_UPD, UPD_REBOOT, &[])?;
     c.drain(Duration::from_millis(100))?;
@@ -490,8 +518,8 @@ pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateO
     std::thread::sleep(Duration::from_millis(500));
     let mut new = None;
     for _ in 0..5 {
-        if let Ok(f) = identify(c, t) {
-            new = Some(f.ver);
+        if let Ok(v) = mon_ver(c, t) {
+            new = Some(v);
             break;
         }
     }
@@ -518,7 +546,7 @@ mod tests {
     }
 
     fn opts(fis_mode: FisMode, chip_erase: bool) -> UpdateOptions {
-        UpdateOptions { fis_mode, chip_erase, training: true, baud_cur: 38400, baud_safe: 9600, baud_upd: 9600, reboot: true }
+        UpdateOptions { fis_mode, chip_erase, training: true, baud_cur: 38400, baud_safe: 9600, baud_upd: 9600, reboot: true, erase_all: true, fs_marker: false }
     }
 
     fn image() -> Image {
@@ -534,21 +562,30 @@ mod tests {
     }
 
     #[test]
-    fn whole_update_by_sectors_leaves_the_flash_as_planned() {
+    fn whole_update_by_sectors_leaves_the_flash_as_ubxfwupdate_does() {
         let mut sim = SimReceiver::zed_f9p();
         let new = run(&mut sim, &opts(FisMode::Merge, false)).unwrap();
         assert_eq!(new.fwver(), Some("HPG 1.51"));
-        assert!(sim.stopped_gnss);
         assert_eq!(sim.overwrites, 0, "every write went to erased flash");
         let db = FlashDb::parse(&sample_xml()).unwrap();
         let p = plan(&image(), db.fis_for(0xEF, 0x4015).unwrap(), FisMode::Merge).unwrap();
         assert_eq!(&sim.flash[..p.content.len()], &p.content[..]);
         assert_eq!(&sim.flash[..72], &sim.fis.clone().unwrap()[..], "the FIS sent is the FIS at offset 0");
+        assert!(sim.flash[p.content.len()..].iter().all(|&b| b == 0xFF), "the rest of the flash erased, no marker");
+        assert_eq!(sim.erases, 512, "every sector erased once");
+        assert_eq!(sim.writes, p.blocks.len());
+    }
+
+    #[test]
+    fn needed_sectors_only_and_sunrays_marker() {
+        let mut sim = SimReceiver::zed_f9p();
+        let o = UpdateOptions { erase_all: false, fs_marker: true, ..opts(FisMode::Merge, false) };
+        run(&mut sim, &o).unwrap();
+        let db = FlashDb::parse(&sample_xml()).unwrap();
+        let p = plan(&image(), db.fis_for(0xEF, 0x4015).unwrap(), FisMode::Merge).unwrap();
         let m = p.marker_offset as usize;
-        assert_eq!(m % 4096, 0);
         assert_eq!(&sim.flash[m..m + 4], &FS_MARKER);
-        assert!(sim.flash[p.content.len()..m].iter().all(|&b| b == 0xFF), "erased between the image and the marker");
-        assert_eq!(sim.erases as u32, p.sectors, "each sector erased once, the marker's included");
+        assert_eq!(sim.erases as u32, p.sectors);
         assert!(sim.flash[(p.sectors as usize) * 4096..].iter().all(|&b| b == 0x5A), "nothing past the marker's sector touched");
     }
 
@@ -566,7 +603,7 @@ mod tests {
         let mut sim = SimReceiver::zed_f9p();
         sim.faults = Faults { drop_write_reply: Some(5), ..Faults::default() };
         run(&mut sim, &opts(FisMode::Merge, false)).unwrap();
-        let blocks = (72 + 29_048usize).div_ceil(BLOCK) + 1;
+        let blocks = (72 + 29_048usize).div_ceil(BLOCK);
         assert_eq!(sim.writes, blocks + 1, "one write twice");
     }
 
@@ -576,7 +613,7 @@ mod tests {
         sim.faults = Faults { corrupt: true, ..Faults::default() };
         let e = run(&mut sim, &opts(FisMode::Merge, false)).unwrap_err().to_string();
         assert!(e.contains("verify FAILED"), "{e}");
-        assert_eq!(sim.mode, Mode::Loader, "left in the loader, to be flashed again");
+        assert_eq!(sim.mode, Mode::Rom, "left in its ROM, to be flashed again");
         assert!(sim.rebooted_into.is_none());
     }
 

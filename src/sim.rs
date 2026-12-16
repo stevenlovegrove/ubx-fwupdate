@@ -48,6 +48,9 @@ pub struct SimReceiver {
     /// Bytes written to a non-erased place (a NOR flash would AND them).
     pub overwrites: usize,
     pub stopped_gnss: bool,
+    /// The port the host is on (CFG-PRT portID: 1 UART1, 3 USB) and its baud rate.
+    pub port_id: u8,
+    pub baud: u32,
     pub rebooted_into: Option<MonVer>,
     pub log: Vec<String>,
     framer: Framer,
@@ -76,6 +79,8 @@ impl SimReceiver {
             erases: 0,
             overwrites: 0,
             stopped_gnss: false,
+            port_id: 1,
+            baud: 9600,
             rebooted_into: None,
             log: vec![],
             framer: Framer::new(),
@@ -105,8 +110,11 @@ impl SimReceiver {
     }
 
     fn handle(&mut self, class: u8, id: u8, p: &[u8]) {
+        // ubxfwupdate.exe sends the loader's commands to the ROM directly
+        // (traced); Sunray starts a loader task first. Both are answered.
+        let mode = if self.mode == Mode::Rom && !(class == ubx::CLS_UPD && id == UPD_SAFEBOOT) { Mode::Loader } else { self.mode };
         let le = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
-        match (self.mode, class, id) {
+        match (mode, class, id) {
             (_, ubx::CLS_MON, ubx::MON_VER) if p.is_empty() => {
                 let v = if self.mode == Mode::App { self.app.clone() } else { self.rom.clone() };
                 self.reply(class, id, &v.to_payload());
@@ -116,6 +124,33 @@ impl SimReceiver {
                 hw3[1] = 34;
                 hw3[2] = 0x01; // rtcCalib, not safeBoot
                 self.reply(class, id, &hw3);
+            }
+            (_, ubx::CLS_UPD, UPD_ROM_CRC) if p.is_empty() => {
+                // The owner's unit's answer (2026-12-16): 0, a CRC of the ROM, the ROM BASE.
+                let mut r = 0u32.to_le_bytes().to_vec();
+                r.extend(0x2AC0_B152u32.to_le_bytes());
+                r.extend(0x118B_2060u32.to_le_bytes());
+                self.reply(class, id, &r);
+                self.ack(id, true);
+            }
+            (_, ubx::CLS_CFG, ubx::CFG_PRT) if p.is_empty() || p == [self.port_id] => {
+                // As the owner's unit answers (UART1: mode 0x8C0, UBX+NMEA+RTCM3 in and out).
+                let mut r = vec![self.port_id, 0, 0, 0];
+                if self.port_id == 3 {
+                    r.extend([0u8; 8]);
+                } else {
+                    r.extend(0x08C0u32.to_le_bytes());
+                    r.extend(self.baud.to_le_bytes());
+                }
+                r.extend([0x23, 0, 0x23, 0, 0, 0, 0, 0]);
+                self.reply(class, id, &r);
+                self.reply(ubx::CLS_ACK, ubx::ACK_ACK, &[class, id]);
+            }
+            (_, ubx::CLS_CFG, ubx::CFG_PRT) if p.len() == 20 => {
+                self.reply(ubx::CLS_ACK, ubx::ACK_ACK, &[class, id]);
+                if p[0] == self.port_id && self.port_id != 3 {
+                    self.baud = u32::from_le_bytes(p[8..12].try_into().unwrap());
+                }
             }
             (Mode::App, ubx::CLS_UPD, UPD_SAFEBOOT) if p.is_empty() => {
                 // Resets into the ROM: nothing answered.
