@@ -29,8 +29,65 @@ pub struct Faults {
     pub drop_write_reply: Option<usize>,
     /// NAK the FIS.
     pub nak_fis: bool,
-    /// Flip a byte in flash after the writes (so the verify fails).
+    /// Flip a byte in flash before each verify (so it fails).
     pub corrupt: bool,
+    /// Flip a byte before the first verify only.
+    pub corrupt_once: bool,
+    /// Faults on the n-th erase or write.
+    pub on: Vec<Fault>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Erase,
+    Write,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// No ACK, no status (the operation done).
+    Drop,
+    /// ACK-NAK and status 0, nothing done.
+    Nak,
+    /// ACK, then status 0, nothing done.
+    Fail,
+    /// The status but no ACK.
+    NoAck,
+    /// The ACK but no status.
+    NoStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub target: Target,
+    /// Which (0-based), counting every message of the target, repeats included.
+    pub n: usize,
+    pub action: Action,
+    /// Also for every later message to the same offset (a persistent fault).
+    pub sticky: bool,
+}
+
+impl std::str::FromStr for Fault {
+    type Err = String;
+    /// `write:5:drop`, `erase:3:nak:sticky`
+    fn from_str(s: &str) -> Result<Fault, String> {
+        let parts: Vec<&str> = s.split(':').collect();
+        let target = match parts.first() {
+            Some(&"write") => Target::Write,
+            Some(&"erase") => Target::Erase,
+            _ => return Err("write|erase:N:drop|nak|fail|noack|nostatus[:sticky]".into()),
+        };
+        let n = parts.get(1).and_then(|n| n.parse().ok()).ok_or("N")?;
+        let action = match parts.get(2) {
+            Some(&"drop") => Action::Drop,
+            Some(&"nak") => Action::Nak,
+            Some(&"fail") => Action::Fail,
+            Some(&"noack") => Action::NoAck,
+            Some(&"nostatus") => Action::NoStatus,
+            _ => return Err("action: drop|nak|fail|noack|nostatus".into()),
+        };
+        Ok(Fault { target, n, action, sticky: parts.get(3) == Some(&"sticky") })
+    }
 }
 
 pub struct SimReceiver {
@@ -45,6 +102,15 @@ pub struct SimReceiver {
     pub faults: Faults,
     pub writes: usize,
     pub erases: usize,
+    /// Erase messages received (repeats and refused ones included).
+    pub erase_msgs: usize,
+    /// Offsets whose operations fail for good (sticky faults).
+    sticky: Vec<(Target, usize, Action)>,
+    /// What was injected, for the log.
+    pub injected: Vec<String>,
+    pub verifies: usize,
+    /// Offsets of every write received.
+    pub write_offsets: Vec<usize>,
     /// Bytes written to a non-erased place (a NOR flash would AND them).
     pub overwrites: usize,
     pub stopped_gnss: bool,
@@ -77,6 +143,11 @@ impl SimReceiver {
             faults: Faults::default(),
             writes: 0,
             erases: 0,
+            erase_msgs: 0,
+            sticky: vec![],
+            injected: vec![],
+            verifies: 0,
+            write_offsets: vec![],
             overwrites: 0,
             stopped_gnss: false,
             port_id: 1,
@@ -85,6 +156,40 @@ impl SimReceiver {
             log: vec![],
             framer: Framer::new(),
             out: VecDeque::new(),
+        }
+    }
+
+    /// The fault for the n-th message of `target` at `off`, if any.
+    fn fault(&mut self, target: Target, n: usize, off: usize) -> Option<Action> {
+        if let Some(&(_, _, a)) = self.sticky.iter().find(|(t, o, _)| *t == target && *o == off) {
+            self.injected.push(format!("{target:?} #{n} at 0x{off:06X}: {a:?} (sticky)"));
+            return Some(a);
+        }
+        let f = self.faults.on.iter().find(|f| f.target == target && f.n == n).copied()?;
+        if f.sticky {
+            self.sticky.push((target, off, f.action));
+        }
+        self.injected.push(format!("{target:?} #{n} at 0x{off:06X}: {:?}", f.action));
+        Some(f.action)
+    }
+
+    /// Answers an erase or write as `fault` says: ACK and status `ok`, or the fault.
+    fn answer(&mut self, id: u8, off: &[u8], ok: bool, fault: Option<Action>) {
+        let (ack, status) = match fault {
+            None => (Some(ok), Some(ok)),
+            Some(Action::Drop) => (None, None),
+            Some(Action::Nak) => (Some(false), Some(false)),
+            Some(Action::Fail) => (Some(true), Some(false)),
+            Some(Action::NoAck) => (None, Some(ok)),
+            Some(Action::NoStatus) => (Some(ok), None),
+        };
+        if let Some(a) = ack {
+            self.ack(id, a);
+        }
+        if let Some(st) = status {
+            let mut r = off[..4].to_vec();
+            r.push(st as u8);
+            self.reply(ubx::CLS_UPD, id, &r);
         }
     }
 
@@ -186,15 +291,16 @@ impl SimReceiver {
             }
             (Mode::Loader, ubx::CLS_UPD, UPD_SECTOR_ERASE) if self.fis.is_some() && p.len() == 4 => {
                 let off = le(p);
+                let n = self.erase_msgs;
+                self.erase_msgs += 1;
+                let fault = self.fault(Target::Erase, n, off);
                 let ok = off % self.sector_size == 0 && off < self.flash.len();
-                if ok {
+                let done = ok && !matches!(fault, Some(Action::Nak) | Some(Action::Fail));
+                if done {
                     self.flash[off..off + self.sector_size].fill(0xFF);
                     self.erases += 1;
                 }
-                self.ack(id, ok);
-                let mut r = p.to_vec();
-                r.push(ok as u8);
-                self.reply(class, id, &r);
+                self.answer(id, p, ok, fault);
             }
             (Mode::Loader, ubx::CLS_UPD, UPD_WRITE) if self.fis.is_some() && p.len() >= 8 => {
                 let (off, len) = (le(p), le(&p[4..]));
@@ -202,7 +308,9 @@ impl SimReceiver {
                 let ok = len == data.len() && off + len <= self.flash.len();
                 let n = self.writes;
                 self.writes += 1;
-                if ok {
+                self.write_offsets.push(off);
+                let fault = self.fault(Target::Write, n, off);
+                if ok && !matches!(fault, Some(Action::Nak) | Some(Action::Fail)) {
                     for (k, &b) in data.iter().enumerate() {
                         if self.flash[off + k] != 0xFF {
                             self.overwrites += 1;
@@ -214,14 +322,13 @@ impl SimReceiver {
                     self.faults.drop_write_reply = None;
                     return;
                 }
-                self.ack(id, ok);
-                let mut r = p[..4].to_vec();
-                r.push(ok as u8);
-                self.reply(class, id, &r);
+                self.answer(id, p, ok, fault);
             }
             (Mode::Loader, ubx::CLS_UPD, UPD_VERIFY) if p.len() == 18 && p[..6] == VERIFY_PREFIX => {
-                if self.faults.corrupt {
+                self.verifies += 1;
+                if self.faults.corrupt || (self.faults.corrupt_once && self.verifies == 1) {
                     self.flash[100] ^= 1;
+                    self.injected.push(format!("verify #{}: a flipped bit", self.verifies));
                 }
                 let size = le(&p[6..]);
                 let want = (le(&p[10..]) as u32, le(&p[14..]) as u32);

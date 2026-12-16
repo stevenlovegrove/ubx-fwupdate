@@ -104,6 +104,17 @@ enum Cmd {
         /// The simulated receiver is on USB (CFG-PRT port 3) rather than UART1
         #[arg(long)]
         usb: bool,
+        /// A fault: write|erase:N:drop|nak|fail|noack|nostatus[:sticky] (N 0-based; repeatable)
+        #[arg(long)]
+        fault: Vec<ubx_fwupdate::sim::Fault>,
+        /// NAK the FIS (UPD-19)
+        #[arg(long)]
+        nak_fis: bool,
+        /// Fail the verify: every time, or (--corrupt-once) the first time only
+        #[arg(long)]
+        corrupt: bool,
+        #[arg(long)]
+        corrupt_once: bool,
         /// The command, after --
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
@@ -248,7 +259,10 @@ fn main() -> Result<()> {
             }
             println!("simulated update done: now {} {}; {} erases, {} writes, {} bytes written twice", new.sw, new.fwver().unwrap_or("?"), sim.erases, sim.writes, sim.overwrites);
         }
-        Cmd::Serve { log, rom, dump_flash, usb, cmd } => serve(&log, rom, usb, dump_flash.as_ref(), &cmd)?,
+        Cmd::Serve { log, rom, dump_flash, usb, fault, nak_fis, corrupt, corrupt_once, cmd } => {
+            let faults = ubx_fwupdate::sim::Faults { on: fault, nak_fis, corrupt, corrupt_once, ..Default::default() };
+            serve(&log, rom, usb, faults, dump_flash.as_ref(), &cmd)?
+        }
         Cmd::Flash { target, fw, flash_xml, fis, baud_safe, baud_upd, chip_erase, no_training, no_reboot, erase_needed_only, fs_marker, i_understand_this_writes_the_receiver } => {
             if !i_understand_this_writes_the_receiver {
                 bail!("refusing to write without --i-understand-this-writes-the-receiver");
@@ -280,7 +294,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn serve(log: &PathBuf, rom: bool, usb: bool, dump: Option<&PathBuf>, cmd: &[String]) -> Result<()> {
+fn serve(log: &PathBuf, rom: bool, usb: bool, faults: ubx_fwupdate::sim::Faults, dump: Option<&PathBuf>, cmd: &[String]) -> Result<()> {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
@@ -306,6 +320,7 @@ fn serve(log: &PathBuf, rom: bool, usb: bool, dump: Option<&PathBuf>, cmd: &[Str
     if usb {
         sim.port_id = 3;
     }
+    sim.faults = faults;
     let mut flog = std::fs::File::create(log)?;
     let mut raw_host = std::fs::File::create(log.with_extension("host"))?;
     let mut raw_rcv = std::fs::File::create(log.with_extension("rcv"))?;
@@ -326,10 +341,13 @@ fn serve(log: &PathBuf, rom: bool, usb: bool, dump: Option<&PathBuf>, cmd: &[Str
                     let p = &f.payload;
                     writeln!(flog, "{:9.3} host> {:02X}-{:02X} [{}] {}", t0.elapsed().as_secs_f64(), f.class, f.id, p.len(), hex(&p[..p.len().min(96)]))?;
                 }
-                let before = sim.log.len();
+                let (before, inj) = (sim.log.len(), sim.injected.len());
                 sim.input(&bytes);
                 for l in &sim.log[before..] {
                     writeln!(flog, "          sim: {l}")?;
+                }
+                for l in &sim.injected[inj..] {
+                    writeln!(flog, "          FAULT: {l}")?;
                 }
                 if fh.skipped > 0 {
                     writeln!(flog, "          ({} non-frame bytes so far from host)", fh.skipped)?;
@@ -366,6 +384,8 @@ fn serve(log: &PathBuf, rom: bool, usb: bool, dump: Option<&PathBuf>, cmd: &[Str
     if let Some(d) = dump {
         std::fs::write(d, &sim.flash)?;
     }
+    println!("faults injected: {:?}", sim.injected);
+    println!("receiver left in {:?}; verifies {}", sim.mode, sim.verifies);
     println!("command exited {status}; sim: {} erases, {} writes, FIS {:?} bytes; log {}", sim.erases, sim.writes, sim.fis.as_ref().map(|f| f.len()), log.display());
     Ok(())
 }

@@ -58,6 +58,27 @@ Where Sunray differs, ubxfwupdate.exe is followed:
   goes with it). `--erase-needed-only` for Sunray's way.
 * Sunray waits 14.4 s before the verify: ubxfwupdate.exe does not.
 
+## Faults: how ubxfwupdate.exe takes them (traced), and what this tool does
+
+Each run injected one fault into the simulated receiver (`ubx-fwupdate serve
+--fault ...`; the 100th write is the block at 0xC800, the 50th erase sector 50).
+The tool's own words are quoted.
+
+| fault | ubxfwupdate.exe | ubx-fwupdate |
+|---|---|---|
+| write: no ACK, no status | sends it again (27 s later, after the rest); SUCCESS | the same, after 1.5 s |
+| write: ACK, no status | sends it again: the status is what counts; SUCCESS | the same |
+| write: status, no ACK | goes on; SUCCESS | the same |
+| write: NAK, or status 0 | stops at once: "Defect flash (write failed) in range 0x0000C800:0x0000CA00"; FAILED (exit 2); no reboot: the receiver stays in its ROM | the same |
+| erase: no answer | sends it again (12 s later); SUCCESS | the same, after 1.5 s |
+| erase: NAK, or status 0, once | "Possibly defect flash (erase failed), sector 50"; sends it again; SUCCESS | sends it again; notes it at the end |
+| erase: refused every time | sent twice, then **hangs** (killed after 15 min) | stops after 3 tries; nothing was written into that sector or past it (writes wait for their sector's erase to be confirmed) |
+| FIS (UPD-19) NAKed | **ignores the NAK** and erases on; here each erase went unanswered and it gave up after 635 s: "Erase retries for sector 0 exceeded" | stops before any erase |
+| verify fails | no retry: "CRC check ERROR", "Verify failed"; no reboot | the same |
+
+In every failure ubxfwupdate.exe left the receiver in its ROM (no UPD-0E),
+to be flashed again; so does this tool.
+
 ## The FIS
 
 flash.xml's `<cmdset>` `<code>` is an 18-word header (word 0's high half the

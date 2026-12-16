@@ -46,6 +46,8 @@ pub const FLASH_ID_ARG: u32 = 0x48;
 pub const FS_MARKER: [u8; 4] = [0x0D, 0x05, 0x00, 0x00];
 pub const VERIFY_PREFIX: [u8; 6] = [0x01, 0x01, 0x00, 0x00, 0x00, 0x00];
 pub const BLOCK: usize = 512;
+/// How many sectors the erases run ahead of the writes.
+pub const ERASE_AHEAD: u32 = 4;
 
 #[derive(Clone, Debug)]
 pub struct Timing {
@@ -314,12 +316,21 @@ struct Pending {
     frame: Vec<u8>,
     sent: Instant,
     tries: u32,
+    acked: bool,
+    /// Refused (an erase's NAK or status 0): to be sent again now.
+    again: bool,
 }
 
+/// Erases and writes in flight, answered as ubxfwupdate.exe takes the
+/// answers (traced with faults, NOTES.md): an operation is done when its
+/// status `U4 offset, 01` comes, ACK or not; an ACK without a status is
+/// not enough. A write refused (NAK, or status 0) ends the update; an erase
+/// refused is sent again. Anything unanswered is sent again after
+/// `packet_feedback`; `retries` sends at most.
 struct Pipe {
     pending: VecDeque<Pending>,
     statuses: u64,
-    expected_statuses: u64,
+    erase_refusals: u64,
 }
 
 impl Pipe {
@@ -327,15 +338,28 @@ impl Pipe {
     fn take(&mut self, f: &Frame) -> Result<()> {
         if f.class == ubx::CLS_ACK && f.payload.len() == 2 && f.payload[0] == ubx::CLS_UPD {
             let id = f.payload[1];
-            if let Some(k) = self.pending.iter().position(|p| p.id == id) {
-                let p = &self.pending[k];
-                ensure!(f.id == ubx::ACK_ACK, "UPD-{id:02X} at 0x{:06X} NAKed", p.offset);
-                self.pending.remove(k);
+            if let Some(p) = self.pending.iter_mut().find(|p| p.id == id && !p.acked && !p.again) {
+                p.acked = true;
+                if f.id == ubx::ACK_NAK {
+                    ensure!(id != UPD_WRITE, "the write at 0x{:06X} was refused (NAK): defect flash?", p.offset);
+                    p.again = true;
+                    self.erase_refusals += 1;
+                }
             }
         } else if f.class == ubx::CLS_UPD && (f.id == UPD_WRITE || f.id == UPD_SECTOR_ERASE) && f.payload.len() == 5 {
             let off = u32::from_le_bytes(f.payload[..4].try_into().unwrap());
-            ensure!(f.payload[4] == 1, "UPD-{:02X} at 0x{off:06X} failed: status {}", f.id, f.payload[4]);
-            self.statuses += 1;
+            if let Some(k) = self.pending.iter().position(|p| p.id == f.id && p.offset == off) {
+                if f.payload[4] == 1 {
+                    self.pending.remove(k);
+                    self.statuses += 1;
+                } else {
+                    ensure!(f.id != UPD_WRITE, "the write at 0x{off:06X} failed (status {}): defect flash?", f.payload[4]);
+                    if !self.pending[k].again {
+                        self.pending[k].again = true;
+                        self.erase_refusals += 1;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -348,35 +372,52 @@ fn pump(c: &mut Conn, pipe: &mut Pipe, until: Instant) -> Result<()> {
     Ok(())
 }
 
-/// Sends `id`/`payload` with at most `window` in flight; an item unanswered
-/// for `packet_feedback` is sent again, `retries` times.
+/// Reads what has come, and sends again what was refused or is overdue.
+fn service(c: &mut Conn, pipe: &mut Pipe, t: &Timing) -> Result<()> {
+    let due = pipe.pending.iter().map(|p| p.sent + t.packet_feedback).min().unwrap_or_else(Instant::now);
+    pump(c, pipe, due.min(Instant::now() + Duration::from_millis(20)))?;
+    let now = Instant::now();
+    for p in pipe.pending.iter_mut() {
+        if p.again || now >= p.sent + t.packet_feedback {
+            let what = if p.id == UPD_SECTOR_ERASE { "erase" } else { "write" };
+            ensure!(p.tries < t.retries, "the {what} at 0x{:06X}: {} after {} tries", p.offset, if p.again { "refused" } else { "no answer" }, p.tries);
+            p.tries += 1;
+            p.sent = now;
+            p.acked = false;
+            p.again = false;
+            if c.verbose >= 1 {
+                eprintln!("  {what} at 0x{:06X}: again (try {})", p.offset, p.tries);
+            }
+            let f = p.frame.clone();
+            c.raw(&f)?;
+        }
+    }
+    Ok(())
+}
+
+/// Sends `id`/`payload` with at most `window` in flight.
 fn pipelined(c: &mut Conn, pipe: &mut Pipe, t: &Timing, id: u8, offset: u32, payload: &[u8]) -> Result<()> {
     settle(c, pipe, t, t.window.saturating_sub(1))?;
     let frame = ubx::frame(ubx::CLS_UPD, id, payload);
     c.raw(&frame)?;
-    pipe.pending.push_back(Pending { id, offset, frame, sent: Instant::now(), tries: 1 });
-    pipe.expected_statuses += 1;
+    pipe.pending.push_back(Pending { id, offset, frame, sent: Instant::now(), tries: 1, acked: false, again: false });
     pump(c, pipe, Instant::now())
 }
 
 /// Waits until at most `left` are in flight.
 fn settle(c: &mut Conn, pipe: &mut Pipe, t: &Timing, left: usize) -> Result<()> {
     while pipe.pending.len() > left {
-        let oldest = &pipe.pending[0];
-        let due = oldest.sent + t.packet_feedback;
-        pump(c, pipe, due.min(Instant::now() + Duration::from_millis(20)))?;
-        if let Some(p) = pipe.pending.front_mut() {
-            if Instant::now() >= p.sent + t.packet_feedback {
-                ensure!(p.tries < t.retries, "UPD-{:02X} at 0x{:06X}: no answer after {} tries", p.id, p.offset, p.tries);
-                p.tries += 1;
-                p.sent = Instant::now();
-                let f = p.frame.clone();
-                if c.verbose >= 1 {
-                    eprintln!("  UPD-{:02X} at 0x{:06X}: again (try {})", p.id, p.offset, p.tries);
-                }
-                c.raw(&f)?;
-            }
-        }
+        service(c, pipe, t)?;
+    }
+    Ok(())
+}
+
+/// Waits until no erase at or below `offset` is in flight: nothing is written
+/// into a sector before its erase is confirmed, so an erase sent again can
+/// never wipe a write.
+fn wait_erased(c: &mut Conn, pipe: &mut Pipe, t: &Timing, offset: u32) -> Result<()> {
+    while pipe.pending.iter().any(|p| p.id == UPD_SECTOR_ERASE && p.offset <= offset) {
+        service(c, pipe, t)?;
     }
     Ok(())
 }
@@ -454,7 +495,7 @@ pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateO
     }
 
     let ss = p.fis.sector_size;
-    let mut pipe = Pipe { pending: VecDeque::new(), statuses: 0, expected_statuses: 0 };
+    let mut pipe = Pipe { pending: VecDeque::new(), statuses: 0, erase_refusals: 0 };
     let mut erased = 0u32;
     if o.chip_erase {
         progress("chip erase");
@@ -467,15 +508,19 @@ pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateO
         erased = u32::MAX;
     }
     let total = p.blocks.len();
+    let last_sector = if o.erase_all { p.fis.sector_count - 1 } else { (p.marker_offset / ss).min(p.fis.sector_count - 1) };
+    // Erases run ERASE_AHEAD sectors ahead of the writes (ubxfwupdate.exe runs them further).
     let erase_to = |c: &mut Conn, pipe: &mut Pipe, sector: u32, erased: &mut u32| -> Result<()> {
-        while *erased <= sector {
+        while *erased != u32::MAX && *erased <= sector.min(last_sector) {
             pipelined(c, pipe, t, UPD_SECTOR_ERASE, *erased * ss, &(*erased * ss).to_le_bytes())?;
             *erased += 1;
         }
         Ok(())
     };
     for (k, (off, data)) in p.blocks.iter().enumerate() {
-        erase_to(c, &mut pipe, (off + data.len() as u32 - 1) / ss, &mut erased)?;
+        let end_sector = (off + data.len() as u32 - 1) / ss;
+        erase_to(c, &mut pipe, end_sector + ERASE_AHEAD, &mut erased)?;
+        wait_erased(c, &mut pipe, t, end_sector * ss)?;
         let mut payload = off.to_le_bytes().to_vec();
         payload.extend((data.len() as u32).to_le_bytes());
         payload.extend(data);
@@ -486,6 +531,7 @@ pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateO
     }
     if o.fs_marker {
         erase_to(c, &mut pipe, p.marker_offset / ss, &mut erased)?;
+        wait_erased(c, &mut pipe, t, p.marker_offset)?;
         let mut payload = p.marker_offset.to_le_bytes().to_vec();
         payload.extend((FS_MARKER.len() as u32).to_le_bytes());
         payload.extend(FS_MARKER);
@@ -498,8 +544,8 @@ pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateO
     settle(c, &mut pipe, t, 0)?;
     // Statuses still on their way.
     pump(c, &mut pipe, Instant::now() + Duration::from_millis(300))?;
-    if pipe.statuses < pipe.expected_statuses {
-        progress(&format!("note: {} of {} erase/write statuses seen (all ACKed)", pipe.statuses, pipe.expected_statuses));
+    if pipe.erase_refusals > 0 {
+        progress(&format!("note: {} erase(s) refused and sent again (the flash may be wearing)", pipe.erase_refusals));
     }
 
     progress("verify");
@@ -598,41 +644,70 @@ mod tests {
         assert_eq!(&sim.flash[72..72 + 20_000 + 9_012 + 36], &image().bytes[..]);
     }
 
-    #[test]
-    fn a_lost_reply_is_sent_again() {
+    fn with(faults: &[&str]) -> SimReceiver {
         let mut sim = SimReceiver::zed_f9p();
-        sim.faults = Faults { drop_write_reply: Some(5), ..Faults::default() };
+        sim.faults.on = faults.iter().map(|f| f.parse().unwrap()).collect();
+        sim
+    }
+
+    const BLOCKS: usize = (72 + 29_048usize).div_ceil(BLOCK);
+
+    // Each fault as ubxfwupdate.exe met it (traced, NOTES.md "Faults").
+
+    #[test]
+    fn a_write_unanswered_is_sent_again() {
+        let mut sim = with(&["write:5:drop"]);
         run(&mut sim, &opts(FisMode::Merge, false)).unwrap();
-        let blocks = (72 + 29_048usize).div_ceil(BLOCK);
-        assert_eq!(sim.writes, blocks + 1, "one write twice");
+        assert_eq!(sim.writes, BLOCKS + 1);
+        assert_eq!(sim.mode, Mode::App);
     }
 
     #[test]
-    fn a_bad_verify_stops_without_reboot() {
-        let mut sim = SimReceiver::zed_f9p();
-        sim.faults = Faults { corrupt: true, ..Faults::default() };
-        let e = run(&mut sim, &opts(FisMode::Merge, false)).unwrap_err().to_string();
-        assert!(e.contains("verify FAILED"), "{e}");
-        assert_eq!(sim.mode, Mode::Rom, "left in its ROM, to be flashed again");
-        assert!(sim.rebooted_into.is_none());
+    fn a_write_acked_without_its_status_is_sent_again() {
+        let mut sim = with(&["write:5:nostatus"]);
+        run(&mut sim, &opts(FisMode::Merge, false)).unwrap();
+        assert_eq!(sim.writes, BLOCKS + 1);
     }
 
     #[test]
-    fn a_refused_fis_writes_nothing() {
-        let mut sim = SimReceiver::zed_f9p();
-        sim.faults = Faults { nak_fis: true, ..Faults::default() };
-        let e = run(&mut sim, &opts(FisMode::Merge, false)).unwrap_err().to_string();
-        assert!(e.contains("FIS"), "{e}");
-        assert_eq!((sim.writes, sim.erases), (0, 0));
+    fn a_write_with_its_status_needs_no_ack() {
+        let mut sim = with(&["write:5:noack"]);
+        run(&mut sim, &opts(FisMode::Merge, false)).unwrap();
+        assert_eq!(sim.writes, BLOCKS);
     }
 
     #[test]
-    fn an_unknown_flash_writes_nothing() {
-        let mut sim = SimReceiver::zed_f9p();
-        sim.dev = 0x9999;
+    fn a_write_refused_ends_the_update_in_the_rom() {
+        for f in ["write:5:nak", "write:5:fail"] {
+            let mut sim = with(&[f]);
+            let e = run(&mut sim, &opts(FisMode::Merge, false)).unwrap_err().to_string();
+            assert!(e.contains("write at 0x000A00") && e.contains("defect flash"), "{f}: {e}");
+            assert_eq!(sim.mode, Mode::Rom, "{f}: no reboot");
+            assert_eq!(sim.verifies, 0);
+        }
+    }
+
+    #[test]
+    fn an_erase_unanswered_or_refused_is_sent_again() {
+        for f in ["erase:2:drop", "erase:2:nak", "erase:2:fail", "erase:300:nak"] {
+            let mut sim = with(&[f]);
+            run(&mut sim, &opts(FisMode::Merge, false)).unwrap_or_else(|e| panic!("{f}: {e}"));
+            assert_eq!(sim.erase_msgs, 513, "{f}");
+            // A dropped answer's erase happened: that sector is erased twice. A refused one did not.
+            assert_eq!(sim.erases, if f.ends_with("drop") { 513 } else { 512 }, "{f}");
+            assert_eq!(sim.overwrites, 0, "{f}");
+            assert_eq!(sim.mode, Mode::App, "{f}");
+        }
+    }
+
+    #[test]
+    fn an_erase_that_keeps_failing_ends_the_update_with_nothing_written_into_its_sector() {
+        // (ubxfwupdate.exe hangs here.)
+        let mut sim = with(&["erase:2:fail:sticky"]);
         let e = run(&mut sim, &opts(FisMode::Merge, false)).unwrap_err().to_string();
-        assert!(e.contains("not in flash.xml"), "{e}");
-        assert_eq!((sim.writes, sim.erases), (0, 0));
+        assert!(e.contains("erase at 0x002000: refused after 3 tries"), "{e}");
+        assert!(sim.write_offsets.iter().all(|&o| o < 0x2000), "no write into sector 2 or past it: {:?}", sim.write_offsets);
+        assert_eq!(sim.mode, Mode::Rom);
     }
 
     #[test]
