@@ -145,3 +145,7 @@ safeboot); an older note (2019) says only UART1 works. Untested on hardware.
   The runs on the Facet that got the NAK had skipped those three (a shortcut
   for "already in the ROM", now removed). What the ROM does with UPD-07 is
   not known: probably a reset into a fresh ROM session.
+- Retried with the vendor's full sequence from the ROM (UPD-25, CFG-PRT poll,
+  UPD-07, MON-VER, UPD-08, CFG-PRT set, FF, MON-VER, UPD-19): the ROM still
+  ACK-NAKs the FIS. The port did not go away after UPD-07 in the ROM; the
+  ROM answered MON-VER as before. Nothing erased. (flash-real5, 2026-12-16)
