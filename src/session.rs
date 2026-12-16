@@ -440,24 +440,24 @@ pub fn update(c: &mut Conn, t: &Timing, image: &Image, db: &FlashDb, o: &UpdateO
         c.raw(&TRAINING)?;
     }
     let found = Found { ver: mon_ver(c, t)?, safeboot: None };
-    if !found.ver.in_rom() {
-        // "ROM CRC Poll": U4 0, U4 ?, U4 the ROM's CRC (= MON-VER's ROM BASE).
-        let crc = c.poll_then_ack(UPD_ROM_CRC, &[], t)?.context("no ROM CRC (UPD-25)")?;
-        ensure!(crc.len() == 12, "ROM CRC reply of {} bytes", crc.len());
-        let rom_crc = u32::from_le_bytes(crc[8..12].try_into().unwrap());
-        if let Some(base) = found.ver.rom_base() {
-            ensure!(base == rom_crc, "UPD-25 says ROM 0x{rom_crc:08X}, MON-VER 0x{base:08X}");
-        }
-        progress(&format!("ROM CRC 0x{rom_crc:08X}"));
-        // "Getting Port connection to receiver": the port this link is (1 UART1, 2 UART2, 3 USB).
-        let prt = c.poll(ubx::CLS_CFG, ubx::CFG_PRT, &[], t)?.context("no CFG-PRT reply")?;
-        let port_id = *prt.first().context("empty CFG-PRT reply")?;
-        progress(&format!("connected to port {port_id}"));
-    } else {
-        // Already in the ROM (a safeboot before, or no firmware): straight to the flash, as Sunray does.
-        progress(&format!("already in the ROM: {}", found.ver.sw));
+    // All of this is sent from the ROM too (traced: ubxfwupdate.exe started
+    // with the receiver already in its ROM does the same, UPD-07 included).
+    if found.ver.in_rom() {
+        progress(&format!("already in the ROM ({}): the same steps, as ubxfwupdate.exe takes them", found.ver.sw));
     }
-    if !found.ver.in_rom() {
+    // "ROM CRC Poll": U4 0, U4 ?, U4 the ROM's CRC (= MON-VER's ROM BASE).
+    let crc = c.poll_then_ack(UPD_ROM_CRC, &[], t)?.context("no ROM CRC (UPD-25)")?;
+    ensure!(crc.len() == 12, "ROM CRC reply of {} bytes", crc.len());
+    let rom_crc = u32::from_le_bytes(crc[8..12].try_into().unwrap());
+    if let Some(base) = found.ver.rom_base() {
+        ensure!(base == rom_crc, "UPD-25 says ROM 0x{rom_crc:08X}, MON-VER 0x{base:08X}");
+    }
+    progress(&format!("ROM CRC 0x{rom_crc:08X}"));
+    // "Getting Port connection to receiver": the port this link is (1 UART1, 2 UART2, 3 USB).
+    let prt = c.poll(ubx::CLS_CFG, ubx::CFG_PRT, &[], t)?.context("no CFG-PRT reply")?;
+    let port_id = *prt.first().context("empty CFG-PRT reply")?;
+    progress(&format!("connected to port {port_id}"));
+    {
         progress("safeboot: UPD-07, the receiver resets into its ROM");
         c.send(ubx::CLS_UPD, UPD_SAFEBOOT, &[])?;
         // On USB the port goes away as the receiver resets: a read error here is expected.
@@ -716,6 +716,25 @@ mod tests {
         assert!(e.contains("erase at 0x002000: refused after 3 tries"), "{e}");
         assert!(sim.write_offsets.iter().all(|&o| o < 0x2000), "no write into sector 2 or past it: {:?}", sim.write_offsets);
         assert_eq!(sim.mode, Mode::Rom);
+    }
+
+    #[test]
+    fn from_the_rom_the_messages_are_ubxfwupdates() {
+        // ubxfwupdate.exe v21.04 started with the receiver already in its ROM
+        // (traced against the owner's ROM's replies, 2026-12-16): erases and writes aside,
+        // then our one MON-VER after the reboot.
+        let mut sim = SimReceiver::zed_f9p();
+        sim.mode = Mode::Rom;
+        sim.port_id = 3;
+        run(&mut sim, &opts(FisMode::Merge, false)).unwrap();
+        let sent: Vec<String> = sim
+            .log
+            .iter()
+            .filter(|l| !l.starts_with(' ') && !l.contains("09-0B") && !l.contains("09-0C"))
+            .map(|l| l.split_once(' ').unwrap().1.to_string())
+            .collect();
+        let vendor = ["0A-04 [0]", "09-25 [0]", "06-00 [0]", "09-07 [0]", "0A-04 [0]", "09-08 [4]", "06-00 [20]", "0A-04 [0]", "09-19 [72]", "09-0D [18]", "09-0E [0]", "0A-04 [0]"];
+        assert_eq!(sent, vendor);
     }
 
     #[test]

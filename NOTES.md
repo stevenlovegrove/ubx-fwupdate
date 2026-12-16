@@ -134,3 +134,14 @@ safeboot); an older note (2019) says only UART1 works. Untested on hardware.
   ubxfwupdate.exe sends for 9D:6015 (traced: `serve --flash 9D:6015`), and the
   traffic before it matches the vendor tool's. ubxfwupdate.exe goes on after a
   NAKed FIS (traced); `--ignore-fis-nak` does the same. Untried as yet.
+- The simulated ROM now answers byte for byte as the owner's ROM did to
+  read-only polls (MON-VER 100 bytes with PROTVER=26.00 / MOD=ZED-F9P, UPD-25,
+  CFG-PRT, MON-GNSS, UPD-06 -> 0x51; no answer to MON-HW3). Traced again with
+  the ISSI chip, from the firmware and from the ROM: ubxfwupdate.exe sends the
+  same 72-byte FIS every time (MD5 ba4562b5...). What the ROM says does not
+  change the FIS.
+- Started with the receiver already in its ROM, ubxfwupdate.exe still sends
+  UPD-25, the CFG-PRT poll and UPD-07, waits ~1.8 s, and goes on as usual.
+  The runs on the Facet that got the NAK had skipped those three (a shortcut
+  for "already in the ROM", now removed). What the ROM does with UPD-07 is
+  not known: probably a reset into a fresh ROM session.

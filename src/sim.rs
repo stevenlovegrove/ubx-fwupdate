@@ -134,7 +134,8 @@ impl SimReceiver {
                 hw: "00190000".into(),
                 ext: ["ROM BASE 0x118B2060", "FWVER=HPG 1.13", "PROTVER=27.12", "MOD=ZED-F9P", "GPS;GLO;GAL;BDS", "SBAS;QZSS"].map(String::from).to_vec(),
             },
-            rom: MonVer { sw: "ROM BOOT 1.02".into(), hw: "00190000".into(), ext: vec![] },
+            // The owner's unit's ROM, as it answers MON-VER (2026-12-16; byte-exact, see tests).
+            rom: MonVer { sw: "ROM BOOT 1.02 (a11814)".into(), hw: "00190000".into(), ext: vec!["PROTVER=26.00".into(), "MOD=ZED-F9P".into()] },
             man: 0xEF,
             dev: 0x4015,
             sector_size: 4096,
@@ -224,6 +225,10 @@ impl SimReceiver {
                 let v = if self.mode == Mode::App { self.app.clone() } else { self.rom.clone() };
                 self.reply(class, id, &v.to_payload());
             }
+            (Mode::Rom | Mode::Loader, ubx::CLS_MON, 0x28) if p.is_empty() => {
+                // MON-GNSS, as the owner's ROM answers it.
+                self.reply(class, id, &[0x00, 0x0f, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00]);
+            }
             (Mode::App, ubx::CLS_MON, ubx::MON_HW3) if p.is_empty() => {
                 let mut hw3 = vec![0u8; 22];
                 hw3[1] = 34;
@@ -247,7 +252,13 @@ impl SimReceiver {
                     r.extend(0x08C0u32.to_le_bytes());
                     r.extend(self.baud.to_le_bytes());
                 }
-                r.extend([0x23, 0, 0x23, 0, 0, 0, 0, 0]);
+                // The ROM's protocols (owner's unit): USB UBX+NMEA+RTCM in, UBX+NMEA out; UART1 UBX only once set.
+                let rom = self.mode != Mode::App;
+                r.extend(match (rom, self.port_id) {
+                    (true, 3) => [0x07, 0, 0x03, 0, 0, 0, 0, 0],
+                    (true, _) => [0x01, 0, 0x01, 0, 0, 0, 0, 0],
+                    _ => [0x23, 0, 0x23, 0, 0, 0, 0, 0],
+                });
                 self.reply(class, id, &r);
                 self.reply(ubx::CLS_ACK, ubx::ACK_ACK, &[class, id]);
             }
@@ -266,7 +277,7 @@ impl SimReceiver {
                 self.ack(id, true);
             }
             (Mode::Loader, ubx::CLS_UPD, UPD_LOADER_VERSION) if p.is_empty() => {
-                self.reply(class, id, &[0x10]);
+                self.reply(class, id, &[0x51]); // the owner's ROM 1.02
                 self.ack(id, true);
             }
             (Mode::Loader, ubx::CLS_CFG, ubx::CFG_RST) if p == STOP_GNSS => self.stopped_gnss = true,
@@ -378,5 +389,32 @@ impl Link for SimReceiver {
     }
     fn has_baud(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_roms_answers_are_the_owners_units_byte_for_byte() {
+        // Captured from the Facet's ZED in safeboot, 2026-12-16 (read-only polls over USB).
+        let real: &[(&[u8], &str)] = &[
+            (&[0x0A, 0x04], "b5620a046400524f4d20424f4f5420312e303220286131313831342900000000000000003030313930303030000050524f545645523d32362e303000000000000000000000000000000000004d4f443d5a45442d46395000000000000000000000000000000000000000516f"),
+            (&[0x09, 0x25], "b56209250c000000000052b1c02a60208b114323b5620501020009253662"),
+            (&[0x06, 0x00], "b56206001400030000000000000000000000070003000000000027ceb5620501020006000e37"),
+            (&[0x0A, 0x37], ""),
+            (&[0x0A, 0x28], "b5620a280800000f0000040000004df9"),
+            (&[0x09, 0x06], "b56209060100516199b5620501020009061743"),
+        ];
+        for (ci, want) in real {
+            let mut sim = SimReceiver::zed_f9p();
+            sim.mode = Mode::Rom;
+            sim.port_id = 3;
+            sim.input(&ubx::frame(ci[0], ci[1], &[]));
+            let mut got = vec![0u8; 4096];
+            let n = crate::link::Link::read(&mut sim, &mut got, std::time::Duration::from_millis(1)).unwrap();
+            assert_eq!(crate::image::hex(&got[..n]), *want, "{:02X}-{:02X}", ci[0], ci[1]);
+        }
     }
 }
