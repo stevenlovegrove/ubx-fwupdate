@@ -4,9 +4,14 @@ Firmware update of a u-blox ZED-F9P from macOS or Linux, in place of
 u-blox's Windows-only `ubxfwupdate.exe`. The protocol is not published; see
 [NOTES.md](NOTES.md) for where each step comes from and how sure it is.
 
-**The write path has not yet been run on a real receiver.** It sends the same
-messages, in the same order, as u-blox's ubxfwupdate.exe v21.04: that tool was
-run under Wine against this crate's simulated receiver
+**The write path has now flashed a real receiver**: a ZED-F9P-00B-01 on
+HPG 1.10 (ROM BASE 0x118B2060, flash EF:4015 WINBOND) was updated to HPG 1.51
+over UART1, verified, and rebooted into `EXT CORE 1.00 (9e1716)` / `HPG 1.51`
+/ `PROTVER=27.50` -- the same build the simulator predicts. It needed
+`--ignore-fis-nak`, as the owner's unit does. See [NOTES.md](NOTES.md#real-hardware).
+
+It sends the same messages, in the same order, as u-blox's ubxfwupdate.exe
+v21.04: that tool was run under Wine against this crate's simulated receiver
 (`tools/trace-ubxfwupdate.sh`, `traces/`), and the simulated flash after its
 run and after this tool's is identical byte for byte.
 

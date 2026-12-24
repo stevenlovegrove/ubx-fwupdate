@@ -166,3 +166,52 @@ safeboot); an older note (2019) says only UART1 works. Untested on hardware.
 - Every saved setting is gone with the flash (the whole flash is erased): UART1
   is back at its default rate until facet-gnss-logger sets it again (at its
   start, or POST /gnss/link).
+
+
+## Real hardware
+
+A ZED-F9P-00B-01 (label), shipped firmware FW 1.00 HPG 1.10, PROTVER 27.10,
+ROM BASE 0x118B2060, flash `0xEF 0x4015` (WINBOND) 512 x 4096 -- the W25Q16
+whose FIS header this crate builds byte-identically to ubxfwupdate.exe's.
+Host: Linux, rustc 1.97.1, flash.xml revision 200062 from u-center v26.10.
+Updated to HPG 1.51 and verified; it came back as `EXT CORE 1.00 (9e1716)`,
+`FWVER=HPG 1.51`, `PROTVER=27.50`, which is what `sim` predicts.
+
+Three things that are worth knowing before trying it:
+
+**Over the ZED's own USB, safeboot never completes.** `flash -p /dev/ttyACM1`
+reports `connected to port 3`, sends UPD-07, the USB device re-enumerates, and
+then:
+
+```
+safeboot: UPD-07, the receiver resets into its ROM
+Error: no MON-VER from the ROM after safeboot
+```
+
+It stops before any erase or write, so nothing is lost, but the receiver is
+left silent in its ROM loader and a soft USB reset will not clear it -- VBUS
+has to drop. A physical replug brings it back on the old firmware intact.
+The same unit flashes without trouble over UART1 (`connected to port 1`), so
+the USB path, not the receiver, is what differs. Possibly the CDC handle the
+tool holds is stale after the re-enumeration and needs reopening.
+
+**Already in the ROM, `-b` must name the ROM's baud, not the firmware's.**
+After an aborted attempt the module stays in the ROM at 9600, so a retry with
+`-b 38400` dies instantly at `no MON-VER reply: wrong port or baud rate?`.
+With `-b 9600` the tool correctly reports `the receiver is running its ROM
+(ROM BOOT 1.02 (a11814)): no firmware in flash, or in safeboot` and carries
+on. Picking the ROM baud automatically on that first poll, or saying which
+baud to retry with, would save a confusing round trip.
+
+**The final reboot check is too quick, and its failure looks like a flash
+failure.** After a fully successful run -- all 2646 blocks written, trailing
+sectors erased, `verify` / `verified` -- the tool exited **1** with:
+
+```
+Error: verified and rebooted, but no MON-VER since: try again in a few seconds
+```
+
+The firmware was fine; polling the receiver about eight seconds later showed
+HPG 1.51 running normally. Since everything before it succeeded, this reads as
+a warning rather than an error: a longer or retried post-reboot poll, and a
+zero exit when the image verified, would avoid implying the write failed.
