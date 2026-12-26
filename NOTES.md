@@ -215,3 +215,41 @@ The firmware was fine; polling the receiver about eight seconds later showed
 HPG 1.51 running normally. Since everything before it succeeded, this reads as
 a warning rather than an error: a longer or retried post-reboot poll, and a
 zero exit when the image verified, would avoid implying the write failed.
+
+### A second unit: u-blox's own C099-F9P
+
+A C099-F9P application board, shipped firmware HPG 1.12, PROTVER 27.11,
+`EXT CORE 1.00 (61b2dd)` -- same ROM BASE 0x118B2060 and the same
+`0xEF 0x4015` (WINBOND) 512 x 4096 flash. Updated to HPG 1.51 and verified,
+`EXT CORE 1.00 (9e1716)` / `PROTVER=27.50`, again matching `sim`. The write
+took the same shape as the first unit: 2646 blocks, sectors 335..512 erased,
+`verified`, then the same premature post-reboot exit 1.
+
+**The FIS NAK is not a property of one receiver.** Run deliberately without
+`--ignore-fis-nak`, this board stops at exactly the same place:
+
+```
+  flash 0xEF 0x4015 (WINBOND): 512 x 4096 bytes
+  UART1 at 9600 baud
+Error: the FIS (UPD-19) was not accepted: Some(false)
+```
+
+That is three units now -- the author's, a SparkFun GPS-RTK2 and u-blox's own
+reference board -- across HPG 1.10 and 1.12 and two different carrier boards.
+Since ubxfwupdate.exe ignores the NAK anyway, going on looks like the normal
+path rather than the exception, so the behaviour may belong on by default with
+a flag to stop instead.
+
+**A C099-F9P needs no external UART adapter.** The board brings ZED UART1 out
+on its own USB bridge, enumerating as `1546:0502` "C099; ZED-F9P" (alongside
+`1546:0503` for the ODIN-W2, and the ZED's own CDC as `1546:01a9`). Its
+factory baud is **460800**, not the ZED's 38400, so `-b 460800`. Polling
+MON-VER through it first is a cheap way to prove the write path before
+flashing. Safeboot completes over this bridge, unlike over the ZED's CDC.
+
+**The update resets the configuration database, which can look like a dead
+port.** Afterwards UART1 is back to the u-blox default 38400, so on a C099 the
+board's own bridge goes quiet at the 460800 it shipped with; the flash layer
+reads empty too. Worth a line in the README, since the natural first move
+after flashing is to reopen the same port at the same baud and conclude the
+receiver did not survive.
